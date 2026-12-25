@@ -2617,7 +2617,9 @@ def update_transaction(args, info):
         state=dict(format=1,node=info['node'],started=now_iso(),boot_id=get_boot(),
                    kernel_before=os.uname().release,pve_before=info['pve_version'],
                    directory=str(run),phase='PREPARING',frr_save='PENDING',error=None)
-        say('本次私有记录目录  '+str(run))
+        verbose = args.all or args.cves or getattr(args,'details',False)
+        if verbose:
+            say('本次私有记录目录  '+str(run))
         try:
             if not args.save_frr:
                 checkpoint(state,run)
@@ -2628,7 +2630,7 @@ def update_transaction(args, info):
                 tools=inspect_tools(plan,not args.no_install_tools,True)
                 state['tool_install']=tools
                 must(not tools['problems'],' '.join(tools['problems']))
-                if tools['install']:
+                if tools['install'] and verbose:
                     say('已模拟工具安装  '+' '.join(tools['install']))
                 p=plan['plan']
                 say('升级 %d 个包，新增 %d 个包，保留 %d 个包。'%(p['upgrades'],p['new'],p['kept']))
@@ -2644,7 +2646,8 @@ def update_transaction(args, info):
             if state['frr_save']=='SAVED_VERIFIED':
                 state['frr_saved_sha256']=startup_hash()
                 must(state['frr_saved_sha256'],'保存后无法核实 FRR 启动配置，停止更新。')
-            say('FRR  '+state['frr_save'])
+            if verbose or state['frr_save'] not in ('SAVED_VERIFIED','NOT_INSTALLED'):
+                say('FRR  '+state['frr_save'])
             if args.save_frr:
                 state['phase']='BACKUP_DONE'
                 state['finished']=now_iso()
@@ -2694,6 +2697,7 @@ def update_transaction(args, info):
             state['error']=str(exc) if isinstance(exc,Blocked) else type(exc).__name__
             if not args.save_frr:
                 checkpoint(state,run)
+            say('FRR  '+SAVE_LABELS.get(state.get('frr_save'),'本次保存未确认'))
             say('本次未完成。请检查 '+str(run)+'，不要直接重启。')
             raise
 
@@ -2717,6 +2721,8 @@ def sanity(args, info, fresh, last, refresh_error=None):
             todo.append('待补装巡检工具  '+' '.join(tools['install']))
     elif tools['missing']:
         notices.append('本机巡检命令缺失，相关功能受限  '+' '.join(tools['missing']))
+    if args.details and args.summary:
+        p.error('--details 与 --summary 不能同时使用')
     if args.no_install_tools and tools['missing']:
         notices.append('已关闭自动补装，仍会更新现有软件包。')
     if refresh_error:
@@ -2824,6 +2830,8 @@ def sanity(args, info, fresh, last, refresh_error=None):
                 issues.append('上次计划中的 %d 个包未确认安装到目标版本，请检查移除或替换情况。'%len(unresolved))
     elif args.verify:
         notices.append('找不到本脚本的升级前记录。本次只检查当前状态，无法对比维护前后的启动及邻居。')
+    boot_errors=boot_check(report['host'],changes.get('kernel_images',[]),changes.get('rebooted'),changes.get('kernel_before'))
+    issues.extend(boot_errors)
     if report['host']['marker'] or report['host']['kernel_pending']:
         todo.append('宿主机有重启请求或待引导内核。')
     if report['summary']['vm_switch_count']:
@@ -2839,10 +2847,187 @@ def sanity(args, info, fresh, last, refresh_error=None):
                 versions=versions,tool_check=tools,
                 apt=apt,apt_refreshed=fresh,apt_up_to_date=(clean if fresh else None),
                 transaction=changes,frr={k:v for k,v in frr.items() if k!='peer_keys'},
-                services=services,other_qemu_images=stale,vm_startup=autostart,security=report,
+                services=services,boot_errors=boot_errors,other_qemu_images=stale,vm_startup=autostart,security=report,
                 issues=issues,notes=notices,todo=todo,exit_code=code)
 
+# Shared short output. Keep these helpers identical in the two standalone tools.
+def few(values, limit=4):
+    values = list(values)
+    return ' '.join(map(str,values[:limit])) + (' … 共 %d 项' % len(values) if len(values)>limit else '')
+
+def frr_line(save, same, previous=None, current=None):
+    if save == 'SAVED_VERIFIED':
+        message = ('上次已保存并核对，文件一致' if same is True else
+                   '上次已保存，当前文件变化或缺失' if same is False else '上次已保存，当前文件未核实')
+    else:
+        message = {'SNAPSHOT_ONLY':'仅保存运行副本，未写入启动配置',
+                   'DISK_ONLY':'仅备份磁盘配置，未保存运行配置',
+                   'NOT_INSTALLED':'未安装', 'PENDING':'保存尚未确认'}.get(save, '未见保存记录')
+    if current is not None:
+        message += '  ·  BGP 邻居/地址族 ' + (str(previous)+' → ' if previous is not None else '') + str(current)
+    return 'FRR   ' + message
+
+def brief_components(report, startup):
+    host, summary = report['host'], report['summary']
+    if report.get('packages'):
+        pkgs = report['packages']
+        parts = []
+        for name, title in ((API,'SDN'), (NET,'SDN 配套'), (KVM,'QEMU')):
+            data = pkgs[name]
+            if name==NET and data['state']=='FIXED' and data['version']==pkgs[API]['version']:
+                continue
+            part = title + ' ' + (data['version'] or '—')
+            if data['state'] != 'FIXED':
+                part += ' ' + PKG_TEXT[data['state']]
+                if data.get('newer_candidate'):
+                    part += '，候选 ' + data['candidate']
+            if name==KVM and not report.get('disk_verified'):
+                part += '，文件未核实'
+            parts.append(part)
+        print('补丁  ' + '  ·  '.join(parts))
+    pending = host['kernel_pending']
+    kernel = host['kernel_running']
+    line = '主机  ' + kernel + (' → '+pending+' 待引导' if pending else '')
+    if host['marker']:
+        line += '  ·  请求重启 ' + (few(host['listed_packages'],3) or '（未登记包名）')
+    elif not pending:
+        line += '  ·  ' + ('引导状态待核实' if host['review'] else '未见重启请求')
+    if host['pins']:
+        line += '  ·  固定 ' + (host['pins'].get('next') or host['pins'].get('persistent','?'))
+    print(line)
+    if 'vms' not in report:
+        return
+    vm = ['运行版达标 %d/%d'%(len(summary['ok_vmids']),len(report['vms']))] if report['vms'] else ['无活动 VM']
+    for key, label in (('restart_vmids','待切换'),('upgrade_first_vmids','先升级再切换'),('review_vmids','待核实')):
+        if summary[key]:
+            vm.append('%s %d 台'%(label,len(summary[key])))
+    vm.append('已停 %d'%report['stopped_count'])
+    print('VM    ' + '  ·  '.join(vm))
+    if startup and (host['marker'] or pending or summary['vm_switch_count']):
+        warnings = []
+        for key, label in (('without_onboot','未设 onboot=1'),('unreadable','自启配置未知')):
+            if startup[key]:
+                warnings.append('%d 台%s'%(len(startup[key]),label))
+        if warnings:
+            print('恢复  ' + '，'.join(warnings) + '，重启前核对 HA 或保存开机名单。')
+
+def boot_check(host, images=(), rebooted=False, kernel_before=None):
+    running, target = host['kernel_running'], host['kernel_pending']
+    pin = host['pins'].get('next') or host['pins'].get('persistent')
+    errors = []
+    if pin and pin != (target or running):
+        errors.append('固定内核与预期启动版本不同，检查引导项。')
+    if any('proxmox-boot-pin' in note or 'next-boot-pin' in note for note in host.get('notes',[])):
+        errors.append('内核固定项无法确认，请检查引导配置。')
+    if host['other_series'] and not pin:
+        errors.append('另有较新内核系列，核对默认引导目标 '+few(host['other_series'],2))
+    if target and target.endswith('-pve'):
+        for prefix in ('vmlinuz-', 'initrd.img-'):
+            path = BOOT/(prefix+target)
+            try:
+                if not path.is_file() or path.stat().st_size==0:
+                    errors.append('请核对缺失或空的引导文件 '+str(path))
+            except OSError:
+                errors.append('无法核对引导文件 '+str(path))
+    if images and not any(family(x)==family(running) and compare(target or running,'ge',x) for x in images):
+        errors.append('上次安装的内核与当前内核系列或目标不符。')
+    if rebooted and target and (target in images or running==kernel_before):
+        errors.append('更新后已重启，目标内核仍未生效，请先检查引导项。')
+    return errors
+# End of shared short output.
+
+def node_brief(res, args):
+    info, report = res['identity'], res['security']
+    apt, last, frr, tools = res['apt'], res['transaction'], res['frr'], res['tool_check']
+    host, s = report['host'], report['summary']
+    reboot = host['marker'] or bool(host['kernel_pending'])
+    reasons = list(dict.fromkeys(res['issues']+host['review']+report['issues']))
+    plan = apt['plan']
+    complete = res['apt_up_to_date']
+    after = last.get('rebooted')
+    if s['upgrade_packages'] or last.get('unconfirmed_packages'):
+        title = '补丁或计划包未达标，先核实安装'
+    elif pending(apt) or (args.plan and tools['install']):
+        title = '还有软件包待处理'
+    elif complete is not True:
+        title = '暂不能确认更新已装完' if reasons else '仅查缓存，使用 --verify 核实'
+    elif last.get('last_phase') not in (None,'PACKAGES_DONE','PENDING_PACKAGES'):
+        title = '上次更新未正常完成，请核实'
+    elif last.get('vm_no_longer_active_here'):
+        title = '更新已安装，需核对 VM 恢复情况'
+    elif host['review'] or res.get('boot_errors'):
+        title = '更新已安装，需核实重启或引导项'
+    elif s['review_vmids'] or report['issues']:
+        title = '更新已安装，补丁生效情况待核实'
+    elif reboot:
+        title = '更新已装完，待重启宿主机' + ('并恢复 VM' if report['vms'] else '')
+    elif s['vm_switch_count']:
+        title = '更新已装完，待切换 VM 的 QEMU 进程'
+    elif res['other_qemu_images']:
+        title = '所查补丁已达标，部分 VM 运行版与磁盘不同'
+    else:
+        title = '更新已装完，未见重启待办'
+    if res['exit_code']==2 and '核实' not in title:
+        title += '，另有异常'
+    print('%s  |  %s  [exit %d]'%(res['node'],title,res['exit_code']))
+    mgmt = info['management']['selected'] or {}
+    bmc = info['ipmi']
+    ips = [x['ip'] for x in bmc['addresses']]
+    print('节点  PVE %s  ·  管理 %s  ·  IPMI %s'%(report['pve_version'],mgmt.get('ip','未确认'),few(ips,2) or '未取得'))
+    parts = [('APT 已刷新' if res['apt_refreshed'] else 'APT 缓存'),
+             '待升级 %d'%plan['upgrades'],'待新装 %d'%plan['new']]
+    if plan['removals'] or plan['kept']:
+        parts.append('移除 %d  保留 %d'%(plan['removals'],plan['kept']))
+    parts.append('dpkg 正常' if apt['dpkg_clean'] else 'dpkg 异常')
+    if after is not None:
+        parts.append('已跨越重启' if after else '更新后未重启')
+    print('更新  '+'  ·  '.join(parts))
+    pending_names = sorted(set(apt['upgradable']) | set(plan['changes']) | set(last.get('unconfirmed_packages',[])))
+    if pending_names:
+        print('待办  '+few(pending_names))
+    if plan['remove_names']:
+        print('移除预演  '+few(plan['remove_names']))
+    if args.plan and tools['install']:
+        print('待补装  '+few(tools['install']))
+    if tools['missing'] and not (args.plan and tools['install']):
+        print('缺少工具  '+few(tools['missing']))
+    brief_components(report,res['vm_startup'])
+    if last.get('vm_no_longer_active_here'):
+        print('本机未见  '+few(last['vm_no_longer_active_here']))
+    if res['other_qemu_images']:
+        print('提示  %d 台达标但运行文件不同于磁盘。'%len(res['other_qemu_images']))
+    if frr.get('mode')!='ABSENT' or last.get('frr_save') not in (None,'NOT_INSTALLED'):
+        print(frr_line(last.get('frr_save'),last.get('frr_config_unchanged'),
+                       last.get('bgp_established_before'),frr.get('established')))
+    if args.summary:
+        print('范围  快速模式未查硬件和详细传感器。')
+    alerts = list(bmc.get('alerts',[])) + list(info.get('hardware',{}).get('alerts',[]))
+    sel = bmc.get('sel') or {}
+    if str(sel.get('Percent Used','')).strip()=='100%':
+        alerts.append('SEL 已用 100%')
+    if str(sel.get('Overflow','')).lower() in ('true','yes','1'):
+        alerts.append('SEL 日志溢出')
+    if alerts:
+        print('告警  '+'  /  '.join(alerts[:3])+('  另有 %d 项'% (len(alerts)-3) if len(alerts)>3 else ''))
+    for prefix, source in [('带外管理报告告警',bmc.get('alerts')), ('检测到存储告警',info.get('hardware',{}).get('alerts'))]:
+        if source:
+            reasons = [m for m in reasons if not m.startswith(prefix)]
+    if not ips:
+        reasons.append('维护前确认带外控制台可用。')
+    if frr.get('mode') in ('SNAPSHOT_ONLY','INACTIVE') and last.get('frr_save')!='SAVED_VERIFIED':
+        reasons.append('FRR 运行配置未确认写入启动文件。')
+    if last.get('lost_peer_families'):
+        print('BGP   未恢复的邻居或地址族 %d 项'%last['lost_peer_families'])
+    if host['other_series']:
+        print('其他系列  '+few(host['other_series'],2))
+    for msg in reasons[:3]:
+        print('核实  '+msg)
+    if len(reasons)>3:
+        print('另有 %d 项待核实，加 --details 展开。'%(len(reasons)-3))
+
 def print_status(res,args):
+    if not (args.all or args.cves or args.details):
+        return node_brief(res,args)
     print_net(res['identity'])
     apt, last, frr, report = (res[k] for k in ['apt','transaction','frr','security'])
     plan=apt['plan']
@@ -2960,9 +3145,12 @@ def main():
     p.add_argument('--ipmi-channel',type=int,choices=range(12),help='指定本地 IPMI LAN 通道')
     p.add_argument('--all',action='store_true',help='展开 DIMM、全部 SDR 读数，PVE 模式另含包清单和逐台 VM')
     p.add_argument('--cves',action='store_true',help='展开版本区间与相关 CVE')
+    p.add_argument('--details',action='store_true',help='展开原有硬件、IPMI、软件包和维护详情。默认只输出关键结果和异常')
     p.add_argument('--summary',action='store_true',help='PVE 快速汇总，跳过硬件详情和慢速 BMC 查询')
     p.add_argument('--json',action='store_true',help='输出 JSON 到标准输出，进度信息走标准错误')
     args=p.parse_args()
+    if args.details and args.summary:
+        p.error('--details 与 --summary 不能同时使用')
     if args.no_install_tools and not (args.plan or args.update):
         p.error('--no-install-tools 仅用于 --plan 或 --update')
     if args.smart and (args.summary or args.ipmi or args.versions or args.save_frr):
@@ -2991,7 +3179,7 @@ def main():
         info=net_inventory(args,snap,quick=args.update)
         fresh=args.update or args.plan or args.verify
         refresh_error=None
-        if not args.json and (args.update or args.save_frr):
+        if not args.json and (args.update or args.save_frr) and (args.all or args.cves or args.details):
             if args.update:
                 print('升级前')
             print_net(info)
@@ -3008,7 +3196,7 @@ def main():
                 return rc
             info=net_inventory(args,packages())
             if not args.json:
-                print('\n升级后复查')
+                print('升级后复查', flush=True)
         elif fresh:
             try:
                 refresh_apt()
